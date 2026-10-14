@@ -291,7 +291,8 @@ uint8_t  can_alive_counter = 0;       /* +1 per status frame; receivers use it
                                          to detect a frozen/stuck sender    */
 uint32_t can_tx_count = 0;
 uint32_t can_rx_count = 0;
-uint32_t can_tx_dropped = 0;          /* no free TX mailbox                 */
+uint32_t can_tx_dropped = 0;          /* no free TX mailbox / CAN not running */
+uint32_t can_start_failures = 0;      /* HAL_CAN_Start attempts that failed */
 
 /* ---- Fault injection overrides (replace real readings) ---- */
 uint8_t  inj_voltage_active = 0;
@@ -330,6 +331,7 @@ static void     Uart_Print(const char *text);
 static void     Bms_SampleInputs(void);
 static void     Outputs_Update(void);
 static void     Can_Start(void);
+static uint8_t  Can_IsRunning(void);
 static void     Can_SendPeriodic(void);
 static void     Can_ReadBack(void);
 static void     Log_StatusLine(void);
@@ -429,6 +431,10 @@ int main(void)
     /* ---- Once per second: status line + LD2 heartbeat ---- */
     if ((sample_count % LOG_EVERY_N_SAMPLES) == 0U)
     {
+      if (!Can_IsRunning())
+      {
+        Can_Start();          /* retry a failed CAN start once per second */
+      }
       Log_StatusLine();
 
       /* LD2: blinking = loop alive and no fault; solid ON = FAULT */
@@ -1105,14 +1111,35 @@ static void Can_Start(void)
   filter.FilterActivation     = ENABLE;
   filter.SlaveStartFilterBank = 14;
 
+  /* HAL_CAN_Start() fails (timeout) if the controller cannot leave init
+   * mode, e.g. CAN_RX held dominant. Recover by re-initialising; the main
+   * loop retries once per second until the controller is running.        */
+  if (hcan1.State == HAL_CAN_STATE_ERROR)
+  {
+    HAL_CAN_DeInit(&hcan1);
+    if (HAL_CAN_Init(&hcan1) != HAL_OK)
+    {
+      return;
+    }
+  }
+
   if ((HAL_CAN_ConfigFilter(&hcan1, &filter) != HAL_OK) ||
       (HAL_CAN_Start(&hcan1) != HAL_OK))
   {
-    Uart_Print("CAN start FAILED\r\n");
+    if (can_start_failures++ == 0U)
+    {
+      Uart_Print("CAN start failed - retrying every 1 s\r\n");
+    }
     return;
   }
   Uart_Print(BMS_CAN_LOOPBACK ? "CAN started: 500 kbit/s, LOOPBACK self-test\r\n"
                               : "CAN started: 500 kbit/s, NORMAL bus mode\r\n");
+}
+
+/** @brief 1 if the CAN controller is started and able to transmit. */
+static uint8_t Can_IsRunning(void)
+{
+  return (HAL_CAN_GetState(&hcan1) == HAL_CAN_STATE_LISTENING) ? 1U : 0U;
 }
 
 /** @brief Queue one standard-ID data frame; counts drops if CAN is busy. */
@@ -1211,7 +1238,7 @@ static void Log_StatusLine(void)
   snprintf(uart_buf, sizeof(uart_buf),
            "Cell 1 Voltage: %lu mV%s (raw %lu) | Cell 1 Temperature: %s%s (raw %lu) | "
            "Cell 1 SOC: %lu %% | MCU Temp: %ld C | State: %s | Flags: 0x%04lX | "
-           "Contactor: %s | CAN tx %lu rx %lu\r\n",
+           "Contactor: %s | CAN %s tx %lu rx %lu\r\n",
            (unsigned long)cell1_voltage_mv, inj_voltage_active ? " [INJ]" : "",
            (unsigned long)adc_voltage_raw,
            t, inj_temp_active ? " [INJ]" : "",
@@ -1221,6 +1248,7 @@ static void Log_StatusLine(void)
            Bms_StateName(bms_state),
            (unsigned long)(live_flags | latched_faults),
            ((bms_state == BMS_STATE_NORMAL) || (bms_state == BMS_STATE_WARNING)) ? "CLOSED" : "OPEN",
+           Can_IsRunning() ? "OK" : "DOWN",
            (unsigned long)can_tx_count, (unsigned long)can_rx_count);
   Uart_Print(uart_buf);
 }

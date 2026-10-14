@@ -151,7 +151,7 @@ USART2 via the ST-LINK virtual COM port, 115200 8N1.
 BMS Controller v0.3.0 started
 CAN started: 500 kbit/s, LOOPBACK self-test
 *** STATE CHANGE: INIT -> NORMAL (flags 0x0000) ***
-Cell 1 Voltage: 3771 mV (raw 3600) | Cell 1 Temperature: 25.0 C (raw 2048) | Cell 1 SOC: 50 % | MCU Temp: 31 C | State: NORMAL | Flags: 0x0000 | Contactor: CLOSED | CAN tx 20 rx 20
+Cell 1 Voltage: 3771 mV (raw 3600) | Cell 1 Temperature: 25.0 C (raw 2048) | Cell 1 SOC: 50 % | MCU Temp: 31 C | State: NORMAL | Flags: 0x0000 | Contactor: CLOSED | CAN OK tx 20 rx 20
 ```
 
 | Command | Description |
