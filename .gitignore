@@ -1,0 +1,6 @@
+# Local-only files: kept on this PC, never uploaded to GitHub
+Firmware/backup/
+Firmware/notes.txt
+
+# Build output (also ignored inside Firmware/BMS_FIRMWARE/.gitignore)
+build/
