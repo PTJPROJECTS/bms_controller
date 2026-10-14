@@ -24,6 +24,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <math.h>   /* logf() for the NTC Beta equation (libm is linked via CMake) */
+#include <stdlib.h> /* strtol() for parsing serial commands                     */
+#include <ctype.h>  /* tolower() for case-insensitive commands                  */
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -36,6 +38,19 @@ typedef struct
   uint32_t ocv_mv;    /* Open-circuit (resting) cell voltage, millivolts */
   uint32_t soc_pct;   /* State of charge at that voltage, 0..100 %        */
 } OcvSocPoint_t;
+
+/* BMS operating states (the "brain" of the BMS).
+ *   INIT    : power-up, no valid measurement evaluated yet
+ *   NORMAL  : everything inside limits, contactor may be closed
+ *   WARNING : near a limit (e.g. warm cell) - keep running but derate
+ *   FAULT   : a protection limit was crossed - contactor must open */
+typedef enum
+{
+  BMS_STATE_INIT = 0,
+  BMS_STATE_NORMAL,
+  BMS_STATE_WARNING,
+  BMS_STATE_FAULT
+} BmsState_t;
 
 /* USER CODE END PTD */
 
@@ -52,15 +67,61 @@ typedef struct
  *   Rank 1 = PA0  (ADC1_IN0)  -> Cell 1 voltage
  *   Rank 2 = internal MCU die temperature sensor
  *   Rank 3 = PA1  (ADC1_IN1)  -> Cell 1 NTC thermistor                    */
-#define ADC_RANKS_WITH_NTC      3U
+
+/* Firmware version, printed at start-up. Bump it on every release. */
+#define FW_VERSION              "0.3.0"
+
+/* ---------------------------------------------------------------------------
+ * Timing. TIM6 fires an interrupt every 100 ms:
+ *   84 MHz timer clock / (Prescaler 8399 + 1) = 10 kHz
+ *   10 kHz / (Period 999 + 1)                 = 10 Hz  -> every 100 ms
+ * Every tick: measure, decide, drive outputs, send CAN.
+ * Every 10th tick (1 s): print the status line.
+ * ------------------------------------------------------------------------- */
+#define SAMPLE_PERIOD_MS        100U
+#define LOG_EVERY_N_SAMPLES     10U
+
+/* ---------------------------------------------------------------------------
+ * CAN (500 kbit/s, standard 11-bit IDs, see can/bms_controller.dbc)
+ * BMS_CAN_LOOPBACK = 1: the CAN controller receives its own frames
+ *   internally - works with NO transceiver connected (self-test).
+ * BMS_CAN_LOOPBACK = 0: normal bus mode - needs a 3.3 V CAN transceiver
+ *   (e.g. SN65HVD230) on PB9 (TX, D14) / PB8 (RX, D15) and another node
+ *   on the bus to acknowledge frames.
+ * ------------------------------------------------------------------------- */
+#define BMS_CAN_LOOPBACK        1
+#define CAN_ID_BMS_CELL_DATA    0x100U  /* cell voltage, temperature, SOC   */
+#define CAN_ID_BMS_STATUS       0x105U  /* state, contactor, fault flags    */
+#define CAN_TEMP_INVALID        ((int16_t)0x8000)  /* sent if NTC has failed */
+
+/* ---------------------------------------------------------------------------
+ * Outputs (pins labelled in the .ioc / main.h)
+ *   LED_GREEN  PB5 (D4)  = NORMAL
+ *   LED_YELLOW PB4 (D5)  = WARNING
+ *   LED_RED    PB10 (D6) = FAULT
+ *   RELAY_CONTACTOR PA8 (D7) = main contactor (energised = closed)
+ * Many hobby relay modules switch ON when their input is LOW ("active low").
+ * Set RELAY_ACTIVE_HIGH to 0 for such a module.
+ * ------------------------------------------------------------------------- */
+#define RELAY_ACTIVE_HIGH       1
+
+/* ---------------------------------------------------------------------------
+ * Fault injection over the serial console (send 'help')
+ * ------------------------------------------------------------------------- */
+#define UART_RX_BUF_SIZE        64U     /* ring buffer filled by interrupt   */
+#define CMD_LINE_MAX            32U     /* longest accepted command          */
 
 /* Cell 1 voltage sense scaling.
  * The ADC pin can only see 0..3.3 V, but a real Li-ion cell goes up to 4.2 V.
  * NEVER connect a cell above 3.3 V straight to PA0. A real build uses a
  * resistor divider, e.g. two equal resistors -> NUM=2, DEN=1 (0..6.6 V range).
- * Left at 1/1 so a potentiometer on PA0 reads exactly as before.           */
-#define CELL_VSENSE_DIV_NUM     1U
-#define CELL_VSENSE_DIV_DEN     1U
+ *
+ * Bench setting: the potentiometer's 0..3.3 V is scaled
+ * by 13/10 so it represents a 0..4.29 V "cell". That lets the pot reach both
+ * the under-voltage (2.5 V) and over-voltage (4.2 V) limits for testing.
+ * Set back to 1/1 to log the raw pin voltage instead.                      */
+#define CELL_VSENSE_DIV_NUM     13U
+#define CELL_VSENSE_DIV_DEN     10U
 
 /* ---------------------------------------------------------------------------
  * NTC thermistor (Cell 1 temperature)
@@ -101,8 +162,8 @@ typedef struct
  *    is the first exothermic step of thermal runaway. A BMS opens the
  *    contactors well before that.
  *
- * These are only DEFINED for now. The fault state machine
- * (NORMAL -> WARNING -> FAULT) that acts on them is the next roadmap step.
+ * These limits are evaluated every 100 ms by Bms_UpdateFaults(), which feeds
+ * the NORMAL -> WARNING -> FAULT state machine in Bms_UpdateState().
  *
  * FUTURE (multi-cell pack): CELL BALANCING
  *  In a series string, cells drift apart in SOC because of small differences
@@ -122,6 +183,37 @@ typedef struct
 #define CELL_TEMP_WARNING_C         45
 #define THERMAL_RUNAWAY_RISK_C      60
 
+/* ---------------------------------------------------------------------------
+ * Fault / warning flags - one bit per condition, all packed in one uint32_t.
+ * Bits 0..7 = FAULTS (latched, open the contactor)
+ * Bits 8..15 = WARNINGS (not latched, clear by themselves)
+ * Packing them as bits means one number describes every problem at once,
+ * and it can later be sent as-is inside a CAN frame.
+ * ------------------------------------------------------------------------- */
+#define FAULT_CELL_OV           (1UL << 0)  /* Cell 1 over-voltage            */
+#define FAULT_CELL_UV           (1UL << 1)  /* Cell 1 under-voltage           */
+#define FAULT_CELL_OT           (1UL << 2)  /* Cell 1 thermal-runaway risk    */
+#define FAULT_TEMP_SENSOR       (1UL << 3)  /* NTC open/short - temp unknown  */
+#define WARN_CELL_HIGH_TEMP     (1UL << 8)  /* Above warning temperature      */
+#define WARN_CELL_LOW_TEMP      (1UL << 9)  /* Below 0 C: charging not allowed */
+#define FAULT_MASK              0x000000FFUL
+#define WARNING_MASK            0x0000FF00UL
+
+/* Debounce: a condition must be seen this many samples IN A ROW (1 sample
+ * every 100 ms -> 5 samples = 500 ms) before it is reported. Filters out
+ * single noisy readings.                                                   */
+#define FAULT_DEBOUNCE_SAMPLES  5U
+
+/* Hysteresis: once tripped, a condition only clears after moving back
+ * past a "clear" level that is safely inside the limit. Without it the
+ * state would flicker on/off when a reading sits right at the threshold.
+ *                    trips at              clears at                     */
+#define CELL_OV_CLEAR_MV        4100U   /* trip > 4200 mV, clear < 4100 mV */
+#define CELL_UV_CLEAR_MV        2700U   /* trip < 2500 mV, clear > 2700 mV */
+#define CELL_OT_CLEAR_C         55      /* trip >= 60 C,   clear < 55 C    */
+#define CELL_TEMP_WARN_CLEAR_C  42      /* trip >= 45 C,   clear < 42 C    */
+#define CELL_LOW_TEMP_CLEAR_C   2       /* trip < 0 C,     clear >= 2 C    */
+
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -133,6 +225,10 @@ typedef struct
 /* Private variables ---------------------------------------------------------*/
 
 ADC_HandleTypeDef hadc1;
+
+CAN_HandleTypeDef hcan1;
+
+TIM_HandleTypeDef htim6;
 
 UART_HandleTypeDef huart2;
 
@@ -147,7 +243,7 @@ uint32_t cell1_voltage_mv = 0;    /* Cell 1 voltage after divider scaling   */
 uint32_t ntc_mv = 0;              /* PA1 pin voltage, mV                    */
 int32_t  cell1_temp_c_x10 = 0;    /* Cell 1 temperature in 0.1 C units      */
 uint32_t cell1_soc_pct = 0;       /* Cell 1 state of charge, %              */
-char uart_buf[192];
+char uart_buf[320];
 
 uint32_t temp_sensor_mv = 0;
 int32_t temperature_c = 0;        /* MCU die temperature, C                 */
@@ -171,6 +267,47 @@ static const OcvSocPoint_t ocv_soc_table[] =
 };
 #define OCV_SOC_TABLE_LEN  (sizeof(ocv_soc_table) / sizeof(ocv_soc_table[0]))
 
+/* ---- BMS state machine variables ---- */
+BmsState_t bms_state = BMS_STATE_INIT;
+uint32_t live_flags = 0;      /* conditions present RIGHT NOW (after debounce)  */
+uint32_t latched_faults = 0;  /* faults that happened; stay set until reset     */
+
+/* One debounce counter per flag bit (index = bit number). */
+static uint8_t debounce_count[16];
+
+/* Set by the blue USER button interrupt, handled in the main loop.
+ * 'volatile' because it is written inside an interrupt: it tells the
+ * compiler to re-read it from memory every time instead of caching it.    */
+volatile uint8_t fault_reset_request = 0;
+
+/* ---- Timer tick (set in TIM6 interrupt, consumed in main loop) ---- */
+volatile uint8_t  sample_tick = 0;
+volatile uint32_t tick_overruns = 0;  /* ticks that arrived before the last one
+                                         was processed = loop too slow      */
+uint32_t sample_count = 0;
+
+/* ---- CAN statistics ---- */
+uint8_t  can_alive_counter = 0;       /* +1 per status frame; receivers use it
+                                         to detect a frozen/stuck sender    */
+uint32_t can_tx_count = 0;
+uint32_t can_rx_count = 0;
+uint32_t can_tx_dropped = 0;          /* no free TX mailbox                 */
+
+/* ---- Fault injection overrides (replace real readings) ---- */
+uint8_t  inj_voltage_active = 0;
+uint32_t inj_voltage_mv = 0;
+uint8_t  inj_temp_active = 0;
+int32_t  inj_temp_c_x10 = 0;
+
+/* Serial receive: the UART interrupt drops each byte into this ring buffer,
+ * the main loop takes them out and assembles a command line.              */
+static volatile uint8_t  rx_ring[UART_RX_BUF_SIZE];
+static volatile uint16_t rx_head = 0;   /* written by the interrupt  */
+static volatile uint16_t rx_tail = 0;   /* written by the main loop  */
+static uint8_t  rx_byte;                /* HAL receives into this    */
+static char     cmd_line[CMD_LINE_MAX + 1];
+static uint8_t  cmd_len = 0;
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -178,10 +315,27 @@ void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_USART2_UART_Init(void);
 static void MX_ADC1_Init(void);
+static void MX_CAN1_Init(void);
+static void MX_TIM6_Init(void);
 /* USER CODE BEGIN PFP */
 static uint32_t Adc_RawToMillivolts(uint32_t raw);
 static int32_t  Cell1_NtcToTemperature_x10(uint32_t ntc_raw);
 static uint32_t Cell1_EstimateSocFromOcv(uint32_t cell_mv);
+static void     Bms_CheckCondition(uint32_t flag, uint8_t trip, uint8_t still_present);
+static void     Bms_UpdateFaults(void);
+static void     Bms_UpdateState(void);
+static void     Bms_HandleFaultReset(void);
+static const char *Bms_StateName(BmsState_t state);
+static void     Uart_Print(const char *text);
+static void     Bms_SampleInputs(void);
+static void     Outputs_Update(void);
+static void     Can_Start(void);
+static void     Can_SendPeriodic(void);
+static void     Can_ReadBack(void);
+static void     Log_StatusLine(void);
+static void     Format_Temp(char *out, size_t len, int32_t t_x10);
+static void     Cmd_Poll(void);
+static void     Cmd_Execute(char *line);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -220,9 +374,19 @@ int main(void)
   MX_GPIO_Init();
   MX_USART2_UART_Init();
   MX_ADC1_Init();
+  MX_CAN1_Init();
+  MX_TIM6_Init();
   /* USER CODE BEGIN 2 */
-  const char msg[] = "BMS Controller Started\r\n";
-  HAL_UART_Transmit(&huart2, (uint8_t *)msg, sizeof(msg) - 1, HAL_MAX_DELAY);
+  Uart_Print("BMS Controller v" FW_VERSION " started\r\n");
+  Uart_Print("Type 'help' + Enter for fault-injection commands\r\n");
+
+  /* Safe start: contactor OPEN and status LEDs off until the first valid
+   * evaluation puts the BMS into NORMAL.                                  */
+  Outputs_Update();
+
+  Can_Start();                                  /* CAN filter + start    */
+  HAL_UART_Receive_IT(&huart2, &rx_byte, 1);    /* console RX interrupt  */
+  HAL_TIM_Base_Start_IT(&htim6);                /* 100 ms sample tick    */
   /* USER CODE END 2 */
 
   /* Initialize leds */
@@ -240,84 +404,43 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
 
-    /* ---- 1. Sample all ADC1 channels (one software-triggered scan) ---- */
-    HAL_ADC_Start(&hadc1);
+    /* Serial commands are checked continuously, not just every 100 ms,
+     * so typing feels instant.                                            */
+    Cmd_Poll();
 
-    /* Rank 1: PA0 -> Cell 1 voltage */
-    HAL_ADC_PollForConversion(&hadc1, HAL_MAX_DELAY);
-    adc_voltage_raw = HAL_ADC_GetValue(&hadc1);
-
-    /* Rank 2: internal MCU die temperature sensor */
-    HAL_ADC_PollForConversion(&hadc1, HAL_MAX_DELAY);
-    adc_temp_raw = HAL_ADC_GetValue(&hadc1);
-
-    /* Rank 3: PA1 -> Cell 1 NTC thermistor.
-     * Guard: until PA1 is added to the .ioc and code is regenerated, the scan
-     * only has 2 ranks. Polling for a 3rd conversion would then hang forever. */
-    uint8_t ntc_present = (hadc1.Init.NbrOfConversion >= ADC_RANKS_WITH_NTC);
-    if (ntc_present)
+    /* Wait for the next 100 ms tick from TIM6. Until it arrives
+     * there is nothing else to do, so go round the loop again.            */
+    if (!sample_tick)
     {
-      HAL_ADC_PollForConversion(&hadc1, HAL_MAX_DELAY);
-      adc_ntc_raw = HAL_ADC_GetValue(&hadc1);
+      continue;
     }
+    sample_tick = 0U;
+    sample_count++;
 
-    HAL_ADC_Stop(&hadc1);
+    /* ---- One BMS cycle (every 100 ms) ---- */
+    Bms_SampleInputs();       /* 1. ADC -> mV / C / SOC (+ injected values)  */
+    Bms_UpdateFaults();       /* 2. which limits are crossed right now?      */
+    Bms_HandleFaultReset();   /* 3. button / 'reset' command - safe to clear? */
+    Bms_UpdateState();        /* 4. pick NORMAL / WARNING / FAULT             */
+    Outputs_Update();         /* 5. LEDs + contactor relay follow the state   */
+    Can_ReadBack();           /* 6. count frames that came back (loopback)    */
+    Can_SendPeriodic();       /* 7. broadcast cell data + status on CAN       */
 
-    /* ---- 2. Convert raw counts to engineering units ---- */
-    voltage_mv       = Adc_RawToMillivolts(adc_voltage_raw);
-    cell1_voltage_mv = (voltage_mv * CELL_VSENSE_DIV_NUM) / CELL_VSENSE_DIV_DEN;
-    cell1_soc_pct    = Cell1_EstimateSocFromOcv(cell1_voltage_mv);
-
-    temp_sensor_mv = Adc_RawToMillivolts(adc_temp_raw);
-    temperature_c  = 25 + (((int32_t)temp_sensor_mv - 760) * 10) / 25;
-
-    /* ---- 3. Build the Cell 1 temperature text ----
-     * printf("%f") is not available with newlib-nano (nano.specs), so the
-     * temperature is kept in tenths of a degree and printed as "int.frac". */
-    char temp_str[40];
-    if (!ntc_present)
+    /* ---- Once per second: status line + LD2 heartbeat ---- */
+    if ((sample_count % LOG_EVERY_N_SAMPLES) == 0U)
     {
-      snprintf(temp_str, sizeof(temp_str), "N/A (add PA1 to .ioc)");
-    }
-    else
-    {
-      ntc_mv = Adc_RawToMillivolts(adc_ntc_raw);
-      cell1_temp_c_x10 = Cell1_NtcToTemperature_x10(adc_ntc_raw);
+      Log_StatusLine();
 
-      if (cell1_temp_c_x10 == TEMP_SENSOR_FAULT_X10)
+      /* LD2: blinking = loop alive and no fault; solid ON = FAULT */
+      if (bms_state == BMS_STATE_FAULT)
       {
-        snprintf(temp_str, sizeof(temp_str), "SENSOR FAULT (%lu mV)",
-                 (unsigned long)ntc_mv);
+        HAL_GPIO_WritePin(LED2_GPIO_PORT, LED2_PIN, GPIO_PIN_SET);
       }
       else
       {
-        /* Print the sign separately so -0.5 C does not show as "0.5". */
-        const char *sign = (cell1_temp_c_x10 < 0) ? "-" : "";
-        int32_t abs_x10  = (cell1_temp_c_x10 < 0) ? -cell1_temp_c_x10 : cell1_temp_c_x10;
-        snprintf(temp_str, sizeof(temp_str), "%s%ld.%ld C",
-                 sign, (long)(abs_x10 / 10), (long)(abs_x10 % 10));
+        HAL_GPIO_TogglePin(LED2_GPIO_PORT, LED2_PIN);
       }
     }
-
-    /* ---- 4. Log one line per sample over USART2 ---- */
-    snprintf(uart_buf,
-             sizeof(uart_buf),
-             "Cell 1 Voltage: %lu mV (raw %lu) | Cell 1 Temperature: %s (raw %lu) | "
-             "Cell 1 SOC: %lu %% | MCU Temp: %ld C\r\n",
-             (unsigned long)cell1_voltage_mv,
-             (unsigned long)adc_voltage_raw,
-             temp_str,
-             (unsigned long)adc_ntc_raw,
-             (unsigned long)cell1_soc_pct,
-             (long)temperature_c);
-    HAL_UART_Transmit(&huart2,
-                      (uint8_t *)uart_buf,
-                      strlen(uart_buf),
-                      HAL_MAX_DELAY);
-
-    /* Heartbeat LED: blinking = main loop alive */
-    HAL_GPIO_TogglePin(LED2_GPIO_PORT, LED2_PIN);
-    HAL_Delay(1000);
   }
   /* USER CODE END 3 */
 }
@@ -442,6 +565,89 @@ static void MX_ADC1_Init(void)
 }
 
 /**
+  * @brief CAN1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_CAN1_Init(void)
+{
+
+  /* USER CODE BEGIN CAN1_Init 0 */
+
+  /* USER CODE END CAN1_Init 0 */
+
+  /* USER CODE BEGIN CAN1_Init 1 */
+
+  /* USER CODE END CAN1_Init 1 */
+  hcan1.Instance = CAN1;
+  hcan1.Init.Prescaler = 6;
+  hcan1.Init.Mode = CAN_MODE_LOOPBACK;
+  hcan1.Init.SyncJumpWidth = CAN_SJW_1TQ;
+  hcan1.Init.TimeSeg1 = CAN_BS1_11TQ;
+  hcan1.Init.TimeSeg2 = CAN_BS2_2TQ;
+  hcan1.Init.TimeTriggeredMode = DISABLE;
+  hcan1.Init.AutoBusOff = DISABLE;
+  hcan1.Init.AutoWakeUp = DISABLE;
+  hcan1.Init.AutoRetransmission = DISABLE;
+  hcan1.Init.ReceiveFifoLocked = DISABLE;
+  hcan1.Init.TransmitFifoPriority = DISABLE;
+  if (HAL_CAN_Init(&hcan1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN CAN1_Init 2 */
+#if (BMS_CAN_LOOPBACK == 0)
+  /* The .ioc starts CAN in loopback (self-test, no transceiver needed).
+   * With a real transceiver and bus, re-initialise in normal mode.      */
+  hcan1.Init.Mode = CAN_MODE_NORMAL;
+  if (HAL_CAN_Init(&hcan1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+#endif
+  /* USER CODE END CAN1_Init 2 */
+
+}
+
+/**
+  * @brief TIM6 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM6_Init(void)
+{
+
+  /* USER CODE BEGIN TIM6_Init 0 */
+
+  /* USER CODE END TIM6_Init 0 */
+
+  TIM_MasterConfigTypeDef sMasterConfig = {0};
+
+  /* USER CODE BEGIN TIM6_Init 1 */
+
+  /* USER CODE END TIM6_Init 1 */
+  htim6.Instance = TIM6;
+  htim6.Init.Prescaler = 8399;
+  htim6.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim6.Init.Period = 999;
+  htim6.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  if (HAL_TIM_Base_Init(&htim6) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim6, &sMasterConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM6_Init 2 */
+
+  /* USER CODE END TIM6_Init 2 */
+
+}
+
+/**
   * @brief USART2 Initialization Function
   * @param None
   * @retval None
@@ -481,6 +687,7 @@ static void MX_USART2_UART_Init(void)
   */
 static void MX_GPIO_Init(void)
 {
+  GPIO_InitTypeDef GPIO_InitStruct = {0};
   /* USER CODE BEGIN MX_GPIO_Init_1 */
 
   /* USER CODE END MX_GPIO_Init_1 */
@@ -490,6 +697,26 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOH_CLK_ENABLE();
   __HAL_RCC_GPIOA_CLK_ENABLE();
   __HAL_RCC_GPIOB_CLK_ENABLE();
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(GPIOB, LED_RED_Pin|LED_YELLOW_Pin|LED_GREEN_Pin, GPIO_PIN_RESET);
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(RELAY_CONTACTOR_GPIO_Port, RELAY_CONTACTOR_Pin, GPIO_PIN_RESET);
+
+  /*Configure GPIO pins : LED_RED_Pin LED_YELLOW_Pin LED_GREEN_Pin */
+  GPIO_InitStruct.Pin = LED_RED_Pin|LED_YELLOW_Pin|LED_GREEN_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : RELAY_CONTACTOR_Pin */
+  GPIO_InitStruct.Pin = RELAY_CONTACTOR_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(RELAY_CONTACTOR_GPIO_Port, &GPIO_InitStruct);
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
 
@@ -596,6 +823,577 @@ static uint32_t Cell1_EstimateSocFromOcv(uint32_t cell_mv)
   }
 
   return ocv_soc_table[OCV_SOC_TABLE_LEN - 1U].soc_pct;  /* not reached */
+}
+
+/**
+  * @brief  Debounce + hysteresis for ONE flag.
+  * @param  flag           the flag bit, e.g. FAULT_CELL_OV
+  * @param  trip           1 if the reading is past the TRIP limit
+  * @param  still_present  1 if the reading has not yet come back past the
+  *                        CLEAR limit (only used while the flag is set)
+  *
+  *  Flag not set:  count samples where 'trip' is true. After
+  *                 FAULT_DEBOUNCE_SAMPLES in a row -> set the flag.
+  *                 Any good sample in between restarts the count.
+  *  Flag set:      keep it until 'still_present' becomes false (hysteresis).
+  */
+static void Bms_CheckCondition(uint32_t flag, uint8_t trip, uint8_t still_present)
+{
+  /* Turn the bit mask into an array index: (1 << 9) -> 9 */
+  uint32_t idx = 0U;
+  while (((flag >> idx) & 1UL) == 0UL)
+  {
+    idx++;
+  }
+
+  if (live_flags & flag)
+  {
+    if (!still_present)
+    {
+      live_flags &= ~flag;          /* back inside the safe zone -> clear */
+    }
+  }
+  else if (trip)
+  {
+    if (++debounce_count[idx] >= FAULT_DEBOUNCE_SAMPLES)
+    {
+      live_flags |= flag;           /* seen N times in a row -> real */
+      debounce_count[idx] = 0U;
+    }
+  }
+  else
+  {
+    debounce_count[idx] = 0U;       /* one good sample restarts the count */
+  }
+}
+
+/**
+  * @brief  Compare the latest Cell 1 readings against the Li-ion limits and
+  *         update live_flags / latched_faults.
+  */
+static void Bms_UpdateFaults(void)
+{
+  /* ---- Voltage checks ---- */
+  Bms_CheckCondition(FAULT_CELL_OV,
+                     cell1_voltage_mv > CELL_OVER_VOLTAGE_MV,
+                     cell1_voltage_mv >= CELL_OV_CLEAR_MV);
+
+  Bms_CheckCondition(FAULT_CELL_UV,
+                     cell1_voltage_mv < CELL_UNDER_VOLTAGE_MV,
+                     cell1_voltage_mv <= CELL_UV_CLEAR_MV);
+
+  /* ---- Temperature checks ---- */
+  uint8_t sensor_bad = (cell1_temp_c_x10 == TEMP_SENSOR_FAULT_X10);
+  Bms_CheckCondition(FAULT_TEMP_SENSOR, sensor_bad, sensor_bad);
+
+  if (!sensor_bad)   /* only judge temperature if the sensor is trustworthy */
+  {
+    int32_t t = cell1_temp_c_x10;   /* tenths of a degree, so 60 C = 600 */
+
+    Bms_CheckCondition(FAULT_CELL_OT,
+                       t >= THERMAL_RUNAWAY_RISK_C * 10,
+                       t >= CELL_OT_CLEAR_C * 10);
+
+    Bms_CheckCondition(WARN_CELL_HIGH_TEMP,
+                       t >= CELL_TEMP_WARNING_C * 10,
+                       t >= CELL_TEMP_WARN_CLEAR_C * 10);
+
+    Bms_CheckCondition(WARN_CELL_LOW_TEMP,
+                       t < CELL_CHARGE_MIN_TEMP_C * 10,
+                       t < CELL_LOW_TEMP_CLEAR_C * 10);
+  }
+
+  /* Faults LATCH: once seen they stay recorded, even if the reading
+   * recovers, until someone deliberately resets them (blue button).
+   * Warnings are not latched - they simply follow live_flags.          */
+  latched_faults |= (live_flags & FAULT_MASK);
+}
+
+/**
+  * @brief  Blue USER button = "fault reset" request (like a service tool
+  *         clearing a fault). Only accepted when no fault is still present.
+  */
+static void Bms_HandleFaultReset(void)
+{
+  if (!fault_reset_request)
+  {
+    return;
+  }
+  fault_reset_request = 0U;
+
+  if (latched_faults == 0U)
+  {
+    Uart_Print(">> Reset pressed: no latched faults to clear\r\n");
+  }
+  else if (live_flags & FAULT_MASK)
+  {
+    /* Never clear a fault whose cause is still there - that is how real
+     * systems avoid re-closing a contactor onto a damaged cell.        */
+    Uart_Print(">> Reset REFUSED: fault condition still present\r\n");
+  }
+  else
+  {
+    latched_faults = 0U;
+    Uart_Print(">> Reset accepted: latched faults cleared\r\n");
+  }
+}
+
+/**
+  * @brief  The state machine. Priority: FAULT > WARNING > NORMAL.
+  *         Prints a line whenever the state changes, so transitions are
+  *         easy to spot in Tera Term.
+  */
+static void Bms_UpdateState(void)
+{
+  BmsState_t new_state;
+
+  if (latched_faults != 0U)
+  {
+    new_state = BMS_STATE_FAULT;
+  }
+  else if (live_flags & WARNING_MASK)
+  {
+    new_state = BMS_STATE_WARNING;
+  }
+  else
+  {
+    new_state = BMS_STATE_NORMAL;
+  }
+
+  if (new_state != bms_state)
+  {
+    char line[96];
+    snprintf(line, sizeof(line), "*** STATE CHANGE: %s -> %s (flags 0x%04lX) ***\r\n",
+             Bms_StateName(bms_state), Bms_StateName(new_state),
+             (unsigned long)(live_flags | latched_faults));
+    Uart_Print(line);
+    bms_state = new_state;
+  }
+}
+
+static const char *Bms_StateName(BmsState_t state)
+{
+  switch (state)
+  {
+    case BMS_STATE_INIT:    return "INIT";
+    case BMS_STATE_NORMAL:  return "NORMAL";
+    case BMS_STATE_WARNING: return "WARNING";
+    case BMS_STATE_FAULT:   return "FAULT";
+    default:                return "UNKNOWN";
+  }
+}
+
+/** @brief Send a text string over USART2 (blocking). */
+static void Uart_Print(const char *text)
+{
+  HAL_UART_Transmit(&huart2, (uint8_t *)text, strlen(text), HAL_MAX_DELAY);
+}
+
+/**
+  * @brief  EXTI interrupt callback from the HAL. Runs when the blue USER
+  *         button (PC13) is pressed. Interrupt code must be SHORT: just set
+  *         a flag here and do the real work in the main loop.
+  */
+void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
+{
+  if (GPIO_Pin == USER_BUTTON_PIN)
+  {
+    fault_reset_request = 1U;
+  }
+}
+
+/* ===========================================================================
+ * Measurements
+ * =========================================================================== */
+
+/**
+  * @brief  Read all three ADC channels and convert them to engineering units.
+  *         Injected values replace the real readings AFTER the ADC
+  *         read, so the rest of the BMS cannot tell the difference - exactly
+  *         how hardware-in-the-loop (HIL) benches test protection logic.
+  */
+static void Bms_SampleInputs(void)
+{
+  /* One software-triggered scan: rank 1 PA0, rank 2 MCU temp, rank 3 PA1 */
+  HAL_ADC_Start(&hadc1);
+  HAL_ADC_PollForConversion(&hadc1, 10);
+  adc_voltage_raw = HAL_ADC_GetValue(&hadc1);
+  HAL_ADC_PollForConversion(&hadc1, 10);
+  adc_temp_raw = HAL_ADC_GetValue(&hadc1);
+  HAL_ADC_PollForConversion(&hadc1, 10);
+  adc_ntc_raw = HAL_ADC_GetValue(&hadc1);
+  HAL_ADC_Stop(&hadc1);
+
+  /* Cell 1 voltage */
+  voltage_mv       = Adc_RawToMillivolts(adc_voltage_raw);
+  cell1_voltage_mv = (voltage_mv * CELL_VSENSE_DIV_NUM) / CELL_VSENSE_DIV_DEN;
+  if (inj_voltage_active)
+  {
+    cell1_voltage_mv = inj_voltage_mv;
+  }
+  cell1_soc_pct = Cell1_EstimateSocFromOcv(cell1_voltage_mv);
+
+  /* MCU die temperature (datasheet typicals: 760 mV at 25 C, 2.5 mV/C) */
+  temp_sensor_mv = Adc_RawToMillivolts(adc_temp_raw);
+  temperature_c  = 25 + (((int32_t)temp_sensor_mv - 760) * 10) / 25;
+
+  /* Cell 1 temperature (NTC on PA1) */
+  ntc_mv           = Adc_RawToMillivolts(adc_ntc_raw);
+  cell1_temp_c_x10 = Cell1_NtcToTemperature_x10(adc_ntc_raw);
+  if (inj_temp_active)
+  {
+    cell1_temp_c_x10 = inj_temp_c_x10;
+  }
+}
+
+/* ===========================================================================
+ * Outputs: status LEDs + contactor relay
+ * =========================================================================== */
+
+/**
+  * @brief  Drive the LEDs and the relay from the current BMS state.
+  *         The contactor is only CLOSED in NORMAL or WARNING. In INIT (not
+  *         yet checked) and FAULT it stays OPEN - "fail safe".
+  */
+static void Outputs_Update(void)
+{
+  uint8_t closed = (bms_state == BMS_STATE_NORMAL) || (bms_state == BMS_STATE_WARNING);
+
+  HAL_GPIO_WritePin(LED_GREEN_GPIO_Port, LED_GREEN_Pin,
+                    (bms_state == BMS_STATE_NORMAL)  ? GPIO_PIN_SET : GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(LED_YELLOW_GPIO_Port, LED_YELLOW_Pin,
+                    (bms_state == BMS_STATE_WARNING) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(LED_RED_GPIO_Port, LED_RED_Pin,
+                    (bms_state == BMS_STATE_FAULT)   ? GPIO_PIN_SET : GPIO_PIN_RESET);
+
+  /* Active-high relay: pin HIGH = closed. Active-low relay: pin LOW = closed.
+   * (closed == RELAY_ACTIVE_HIGH) picks the right pin level for both.     */
+  HAL_GPIO_WritePin(RELAY_CONTACTOR_GPIO_Port, RELAY_CONTACTOR_Pin,
+                    (closed == RELAY_ACTIVE_HIGH) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+}
+
+/* ===========================================================================
+ * CAN
+ * Frame layouts (little-endian / Intel byte order), also in
+ * can/bms_controller.dbc so tools like SavvyCAN can decode them:
+ *
+ *  0x100 BMS_CellData (6 bytes, every 100 ms)
+ *    byte 0-1  Cell 1 voltage      uint16  1 mV/bit
+ *    byte 2-3  Cell 1 temperature  int16   0.1 C/bit  (0x8000 = invalid)
+ *    byte 4    Cell 1 SOC          uint8   1 %/bit
+ *    byte 5    MCU temperature     int8    1 C/bit
+ *
+ *  0x105 BMS_Status (5 bytes, every 100 ms)
+ *    byte 0    BMS state           0=INIT 1=NORMAL 2=WARNING 3=FAULT
+ *    byte 1    Contactor closed    0/1
+ *    byte 2-3  Flags               uint16  same bits as live|latched flags
+ *    byte 4    Alive counter       uint8   +1 every frame (wraps at 255)
+ * =========================================================================== */
+
+/** @brief Accept every frame into FIFO0, then start the CAN peripheral. */
+static void Can_Start(void)
+{
+  CAN_FilterTypeDef filter = {0};
+  filter.FilterBank           = 0;
+  filter.FilterMode           = CAN_FILTERMODE_IDMASK;
+  filter.FilterScale          = CAN_FILTERSCALE_32BIT;
+  filter.FilterIdHigh         = 0x0000;   /* mask 0 = "don't care" about */
+  filter.FilterIdLow          = 0x0000;   /* any ID bit -> accept all     */
+  filter.FilterMaskIdHigh     = 0x0000;
+  filter.FilterMaskIdLow      = 0x0000;
+  filter.FilterFIFOAssignment = CAN_RX_FIFO0;
+  filter.FilterActivation     = ENABLE;
+  filter.SlaveStartFilterBank = 14;
+
+  if ((HAL_CAN_ConfigFilter(&hcan1, &filter) != HAL_OK) ||
+      (HAL_CAN_Start(&hcan1) != HAL_OK))
+  {
+    Uart_Print("CAN start FAILED\r\n");
+    return;
+  }
+  Uart_Print(BMS_CAN_LOOPBACK ? "CAN started: 500 kbit/s, LOOPBACK self-test\r\n"
+                              : "CAN started: 500 kbit/s, NORMAL bus mode\r\n");
+}
+
+/** @brief Queue one standard-ID data frame; counts drops if CAN is busy. */
+static void Can_Send(uint32_t std_id, const uint8_t *data, uint32_t dlc)
+{
+  CAN_TxHeaderTypeDef header = {0};
+  uint32_t mailbox;
+
+  header.StdId              = std_id;
+  header.IDE                = CAN_ID_STD;   /* 11-bit identifier */
+  header.RTR                = CAN_RTR_DATA;
+  header.DLC                = dlc;
+  header.TransmitGlobalTime = DISABLE;
+
+  if ((HAL_CAN_GetTxMailboxesFreeLevel(&hcan1) > 0U) &&
+      (HAL_CAN_AddTxMessage(&hcan1, &header, (uint8_t *)data, &mailbox) == HAL_OK))
+  {
+    can_tx_count++;
+  }
+  else
+  {
+    can_tx_dropped++;
+  }
+}
+
+/** @brief Pack and send both BMS frames (called every 100 ms). */
+static void Can_SendPeriodic(void)
+{
+  uint8_t d[8];
+
+  /* ---- 0x100 BMS_CellData ---- */
+  uint16_t mv = (cell1_voltage_mv > 0xFFFFU) ? 0xFFFFU : (uint16_t)cell1_voltage_mv;
+  int16_t  t  = (cell1_temp_c_x10 == TEMP_SENSOR_FAULT_X10) ? CAN_TEMP_INVALID
+                                                            : (int16_t)cell1_temp_c_x10;
+  int32_t  mcu = temperature_c;
+  if (mcu > 127)  { mcu = 127; }
+  if (mcu < -128) { mcu = -128; }
+
+  d[0] = (uint8_t)(mv & 0xFFU);              /* low byte first (Intel) */
+  d[1] = (uint8_t)(mv >> 8);
+  d[2] = (uint8_t)((uint16_t)t & 0xFFU);
+  d[3] = (uint8_t)((uint16_t)t >> 8);
+  d[4] = (uint8_t)cell1_soc_pct;
+  d[5] = (uint8_t)(int8_t)mcu;
+  Can_Send(CAN_ID_BMS_CELL_DATA, d, 6U);
+
+  /* ---- 0x105 BMS_Status ---- */
+  uint16_t flags = (uint16_t)((live_flags | latched_faults) & 0xFFFFU);
+  d[0] = (uint8_t)bms_state;
+  d[1] = ((bms_state == BMS_STATE_NORMAL) || (bms_state == BMS_STATE_WARNING)) ? 1U : 0U;
+  d[2] = (uint8_t)(flags & 0xFFU);
+  d[3] = (uint8_t)(flags >> 8);
+  d[4] = can_alive_counter++;
+  Can_Send(CAN_ID_BMS_STATUS, d, 5U);
+}
+
+/** @brief Empty RX FIFO0. In loopback mode these are our own frames. */
+static void Can_ReadBack(void)
+{
+  CAN_RxHeaderTypeDef rx_header;
+  uint8_t rx_data[8];
+
+  while (HAL_CAN_GetRxFifoFillLevel(&hcan1, CAN_RX_FIFO0) > 0U)
+  {
+    if (HAL_CAN_GetRxMessage(&hcan1, CAN_RX_FIFO0, &rx_header, rx_data) == HAL_OK)
+    {
+      can_rx_count++;
+    }
+  }
+}
+
+/* ===========================================================================
+ * Logging
+ * =========================================================================== */
+
+/** @brief Format tenths of a degree as "-2.5 C" (no float printf needed). */
+static void Format_Temp(char *out, size_t len, int32_t t_x10)
+{
+  if (t_x10 == TEMP_SENSOR_FAULT_X10)
+  {
+    snprintf(out, len, "SENSOR FAULT");
+    return;
+  }
+  /* Print the sign separately so -0.5 C does not show as "0.5". */
+  const char *sign = (t_x10 < 0) ? "-" : "";
+  int32_t a = (t_x10 < 0) ? -t_x10 : t_x10;
+  snprintf(out, len, "%s%ld.%ld C", sign, (long)(a / 10), (long)(a % 10));
+}
+
+/** @brief One status line. "[INJ]" marks values that are injected, not real. */
+static void Log_StatusLine(void)
+{
+  char t[24];
+  Format_Temp(t, sizeof(t), cell1_temp_c_x10);
+
+  snprintf(uart_buf, sizeof(uart_buf),
+           "Cell 1 Voltage: %lu mV%s (raw %lu) | Cell 1 Temperature: %s%s (raw %lu) | "
+           "Cell 1 SOC: %lu %% | MCU Temp: %ld C | State: %s | Flags: 0x%04lX | "
+           "Contactor: %s | CAN tx %lu rx %lu\r\n",
+           (unsigned long)cell1_voltage_mv, inj_voltage_active ? " [INJ]" : "",
+           (unsigned long)adc_voltage_raw,
+           t, inj_temp_active ? " [INJ]" : "",
+           (unsigned long)adc_ntc_raw,
+           (unsigned long)cell1_soc_pct,
+           (long)temperature_c,
+           Bms_StateName(bms_state),
+           (unsigned long)(live_flags | latched_faults),
+           ((bms_state == BMS_STATE_NORMAL) || (bms_state == BMS_STATE_WARNING)) ? "CLOSED" : "OPEN",
+           (unsigned long)can_tx_count, (unsigned long)can_rx_count);
+  Uart_Print(uart_buf);
+}
+
+/* ===========================================================================
+ * Serial command interface for fault injection
+ * =========================================================================== */
+
+/** @brief Take received bytes out of the ring buffer and build a line. */
+static void Cmd_Poll(void)
+{
+  while (rx_tail != rx_head)
+  {
+    uint8_t c = rx_ring[rx_tail];
+    rx_tail = (uint16_t)((rx_tail + 1U) % UART_RX_BUF_SIZE);
+
+    if ((c == '\r') || (c == '\n'))
+    {
+      if (cmd_len > 0U)
+      {
+        Uart_Print("\r\n");
+        cmd_line[cmd_len] = '\0';
+        Cmd_Execute(cmd_line);
+        cmd_len = 0U;
+      }
+    }
+    else if ((c == 0x08U) || (c == 0x7FU))       /* backspace / delete */
+    {
+      if (cmd_len > 0U)
+      {
+        cmd_len--;
+        Uart_Print("\b \b");
+      }
+    }
+    else if ((c >= 0x20U) && (c < 0x7FU) && (cmd_len < CMD_LINE_MAX))
+    {
+      cmd_line[cmd_len++] = (char)tolower(c);
+      HAL_UART_Transmit(&huart2, &c, 1, 10);     /* echo what was typed */
+    }
+  }
+}
+
+/** @brief Parse a whole number; returns 1 if the text was a valid number. */
+static uint8_t Cmd_ParseLong(const char *text, long *value)
+{
+  char *end;
+  *value = strtol(text, &end, 10);
+  return (end != text) && (*end == '\0');
+}
+
+/**
+  * @brief  Run one command. Replies start with "OK" or "ERR" so a test
+  *         script can check them automatically.
+  */
+static void Cmd_Execute(char *line)
+{
+  char reply[96];
+  long v;
+
+  if (strcmp(line, "help") == 0)
+  {
+    Uart_Print("Commands:\r\n"
+               "  status        print the status line now\r\n"
+               "  inj v <mV>    inject Cell 1 voltage, e.g. inj v 4300\r\n"
+               "  inj t <C>     inject Cell 1 temperature, e.g. inj t 65\r\n"
+               "  inj t open    inject a broken (open) temperature sensor\r\n"
+               "  inj v off | inj t off | inj off   stop injecting\r\n"
+               "  reset         clear latched faults (same as blue button)\r\n");
+  }
+  else if (strcmp(line, "status") == 0)
+  {
+    Log_StatusLine();
+  }
+  else if (strcmp(line, "reset") == 0)
+  {
+    fault_reset_request = 1U;
+    Uart_Print("OK reset requested\r\n");
+  }
+  else if (strcmp(line, "inj off") == 0)
+  {
+    inj_voltage_active = 0U;
+    inj_temp_active    = 0U;
+    Uart_Print("OK injection off - using real sensors\r\n");
+  }
+  else if (strcmp(line, "inj v off") == 0)
+  {
+    inj_voltage_active = 0U;
+    Uart_Print("OK voltage injection off\r\n");
+  }
+  else if (strcmp(line, "inj t off") == 0)
+  {
+    inj_temp_active = 0U;
+    Uart_Print("OK temperature injection off\r\n");
+  }
+  else if (strcmp(line, "inj t open") == 0)
+  {
+    inj_temp_c_x10  = TEMP_SENSOR_FAULT_X10;
+    inj_temp_active = 1U;
+    Uart_Print("OK inject temperature sensor OPEN\r\n");
+  }
+  else if (strncmp(line, "inj v ", 6) == 0)
+  {
+    if (Cmd_ParseLong(line + 6, &v) && (v >= 0) && (v <= 6000))
+    {
+      inj_voltage_mv     = (uint32_t)v;
+      inj_voltage_active = 1U;
+      snprintf(reply, sizeof(reply), "OK inject voltage %ld mV\r\n", v);
+      Uart_Print(reply);
+    }
+    else
+    {
+      Uart_Print("ERR voltage must be 0..6000 mV\r\n");
+    }
+  }
+  else if (strncmp(line, "inj t ", 6) == 0)
+  {
+    if (Cmd_ParseLong(line + 6, &v) && (v >= -40) && (v <= 150))
+    {
+      inj_temp_c_x10  = (int32_t)v * 10;
+      inj_temp_active = 1U;
+      snprintf(reply, sizeof(reply), "OK inject temperature %ld C\r\n", v);
+      Uart_Print(reply);
+    }
+    else
+    {
+      Uart_Print("ERR temperature must be -40..150 C or 'open'\r\n");
+    }
+  }
+  else
+  {
+    Uart_Print("ERR unknown command (type help)\r\n");
+  }
+}
+
+/* ===========================================================================
+ * Interrupt callbacks (keep them SHORT - set a flag / store a byte, return)
+ * =========================================================================== */
+
+/** @brief TIM6 update interrupt, every 100 ms. */
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
+{
+  if (htim->Instance == TIM6)
+  {
+    if (sample_tick)
+    {
+      tick_overruns++;   /* previous tick not handled yet: loop too slow */
+    }
+    sample_tick = 1U;
+  }
+}
+
+/** @brief One byte received on USART2: store it, listen again. */
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+  if (huart->Instance == USART2)
+  {
+    uint16_t next = (uint16_t)((rx_head + 1U) % UART_RX_BUF_SIZE);
+    if (next != rx_tail)          /* drop the byte if the buffer is full */
+    {
+      rx_ring[rx_head] = rx_byte;
+      rx_head = next;
+    }
+    HAL_UART_Receive_IT(&huart2, &rx_byte, 1);
+  }
+}
+
+/** @brief UART error (e.g. overrun): HAL stops receiving, so restart it. */
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
+{
+  if (huart->Instance == USART2)
+  {
+    HAL_UART_Receive_IT(&huart2, &rx_byte, 1);
+  }
 }
 
 /* USER CODE END 4 */

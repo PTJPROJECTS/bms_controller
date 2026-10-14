@@ -1,0 +1,56 @@
+VERSION "0.3.0"
+
+
+NS_ :
+	NS_DESC_
+	CM_
+	BA_DEF_
+	BA_
+	VAL_
+	BA_DEF_DEF_
+	VAL_TABLE_
+	SIG_GROUP_
+	SIG_VALTYPE_
+
+BS_:
+
+BU_: BMS
+
+
+BO_ 256 BMS_CellData: 6 BMS
+ SG_ Cell1_Voltage : 0|16@1+ (0.001,0) [0|65.535] "V" Vector__XXX
+ SG_ Cell1_Temperature : 16|16@1- (0.1,0) [-3276.8|3276.7] "degC" Vector__XXX
+ SG_ Cell1_SOC : 32|8@1+ (1,0) [0|100] "%" Vector__XXX
+ SG_ MCU_Temperature : 40|8@1- (1,0) [-128|127] "degC" Vector__XXX
+
+BO_ 261 BMS_Status: 5 BMS
+ SG_ BMS_State : 0|8@1+ (1,0) [0|3] "" Vector__XXX
+ SG_ Contactor_Closed : 8|8@1+ (1,0) [0|1] "" Vector__XXX
+ SG_ Fault_CellOverVoltage : 16|1@1+ (1,0) [0|1] "" Vector__XXX
+ SG_ Fault_CellUnderVoltage : 17|1@1+ (1,0) [0|1] "" Vector__XXX
+ SG_ Fault_CellOverTemp : 18|1@1+ (1,0) [0|1] "" Vector__XXX
+ SG_ Fault_TempSensor : 19|1@1+ (1,0) [0|1] "" Vector__XXX
+ SG_ Warn_CellHighTemp : 24|1@1+ (1,0) [0|1] "" Vector__XXX
+ SG_ Warn_CellLowTemp : 25|1@1+ (1,0) [0|1] "" Vector__XXX
+ SG_ Alive_Counter : 32|8@1+ (1,0) [0|255] "" Vector__XXX
+
+
+CM_ BU_ BMS "STM32 NUCLEO-F446RE single-cell BMS controller, 500 kbit/s, standard IDs.";
+CM_ BO_ 256 "Cell 1 measurements, sent every 100 ms.";
+CM_ SG_ 256 Cell1_Voltage "Cell 1 voltage.";
+CM_ SG_ 256 Cell1_Temperature "Cell 1 NTC temperature. Raw 0x8000 (-3276.8) = sensor invalid.";
+CM_ SG_ 256 Cell1_SOC "State of charge from OCV lookup (simplified, no Coulomb counting).";
+CM_ SG_ 256 MCU_Temperature "STM32 internal die temperature.";
+CM_ BO_ 261 "BMS state, contactor and fault flags, sent every 100 ms.";
+CM_ SG_ 261 BMS_State "Operating state of the BMS state machine.";
+CM_ SG_ 261 Contactor_Closed "1 = main contactor (relay) closed, 0 = open.";
+CM_ SG_ 261 Fault_CellOverVoltage "Latched: Cell 1 > 4200 mV.";
+CM_ SG_ 261 Fault_CellUnderVoltage "Latched: Cell 1 < 2500 mV.";
+CM_ SG_ 261 Fault_CellOverTemp "Latched: Cell 1 >= 60 C (thermal-runaway risk).";
+CM_ SG_ 261 Fault_TempSensor "Latched: NTC open or shorted.";
+CM_ SG_ 261 Warn_CellHighTemp "Cell 1 >= 45 C, clears below 42 C.";
+CM_ SG_ 261 Warn_CellLowTemp "Cell 1 < 0 C (charging not allowed), clears at 2 C.";
+CM_ SG_ 261 Alive_Counter "Increments every frame; a frozen value means the BMS has stopped.";
+
+VAL_ 261 BMS_State 0 "INIT" 1 "NORMAL" 2 "WARNING" 3 "FAULT" ;
+VAL_ 261 Contactor_Closed 0 "OPEN" 1 "CLOSED" ;
